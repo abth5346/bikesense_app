@@ -185,6 +185,12 @@
         </div>
 
         <div class="card">
+            <div class="card-title">Orientation</div>
+            <div id="orientation" class="value">--</div>
+            <div id="orientationDelta" class="unit">Waiting for reference sample</div>
+        </div>
+
+        <div class="card">
             <div class="card-title">Battery</div>
             <div id="battery" class="value">--</div>
             <div class="unit">percent</div>
@@ -249,7 +255,14 @@ const terrainElement = document.getElementById("terrain");
 const accelXElement = document.getElementById("accelX");
 const accelYElement = document.getElementById("accelY");
 const accelZElement = document.getElementById("accelZ");
+const orientationElement = document.getElementById("orientation");
+const orientationDeltaElement = document.getElementById("orientationDelta");
 const batteryElement = document.getElementById("battery");
+
+// The first accelerometer sample after connecting is assumed to be flat
+// and stationary. Later pitch changes are measured relative to that sample.
+const ORIENTATION_THRESHOLD_DEG = 5;
+let referencePitchDeg = null;
 const sequenceElement = document.getElementById("sequence");
 const connectionElement = document.getElementById("connection");
 const logElement = document.getElementById("log");
@@ -354,6 +367,29 @@ function handleTelemetry(event) {
     const battery = data.getUint8(10);
     const terrainCode = data.getUint8(11);
 
+    // Estimate pitch from gravity measured by the accelerometer.
+    const pitchDeg = Math.atan2(
+        -accelX,
+        Math.sqrt(accelY * accelY + accelZ * accelZ)
+    ) * (180 / Math.PI);
+
+    // Capture the first packet as the flat-bike reference.
+    if (referencePitchDeg === null) {
+        referencePitchDeg = pitchDeg;
+        log(`Orientation reference captured: ${referencePitchDeg.toFixed(1)}° (assumed flat).`);
+    }
+
+    const pitchChangeDeg = pitchDeg - referencePitchDeg;
+    let orientation;
+
+    if (pitchChangeDeg > ORIENTATION_THRESHOLD_DEG) {
+        orientation = "Incline";
+    } else if (pitchChangeDeg < -ORIENTATION_THRESHOLD_DEG) {
+        orientation = "Decline";
+    } else {
+        orientation = "Flat";
+    }
+
     // Firmware proposal: speedRaw is hundredths of km/h.
     const speedKmh = speedRaw / 100;
     const speedMph = speedKmh * 0.621371;
@@ -362,6 +398,9 @@ function handleTelemetry(event) {
     accelXElement.textContent = accelX;
     accelYElement.textContent = accelY;
     accelZElement.textContent = accelZ;
+    orientationElement.textContent = orientation;
+    orientationDeltaElement.textContent =
+        `${pitchChangeDeg >= 0 ? "+" : ""}${pitchChangeDeg.toFixed(1)}° from reference`;
     speedElement.textContent = speedMph.toFixed(1);
     batteryElement.textContent = `${battery}%`;
     terrainElement.textContent = TERRAIN_NAMES[terrainCode] ?? `Code ${terrainCode}`;
@@ -369,6 +408,7 @@ function handleTelemetry(event) {
     log(
         `Telemetry #${sequence}: ` +
         `X=${accelX} mg, Y=${accelY} mg, Z=${accelZ} mg, ` +
+        `Orientation=${orientation} (${pitchChangeDeg.toFixed(1)}° from reference), ` +
         `Speed=${speedKmh.toFixed(2)} km/h (${speedMph.toFixed(1)} mph), ` +
         `Battery=${battery}%, Terrain=${TERRAIN_NAMES[terrainCode] ?? terrainCode}`
     );
@@ -397,6 +437,9 @@ function resetUI() {
     accelXElement.textContent = "--";
     accelYElement.textContent = "--";
     accelZElement.textContent = "--";
+    orientationElement.textContent = "--";
+    orientationDeltaElement.textContent = "Waiting for reference sample";
+    referencePitchDeg = null;
     batteryElement.textContent = "--";
     sequenceElement.textContent = "--";
 
