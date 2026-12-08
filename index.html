@@ -123,6 +123,24 @@
             margin-bottom: 8px;
         }
 
+        .training-select {
+            width: 100%;
+            margin-top: 10px;
+            padding: 12px 10px;
+            border: 1px solid #4b5563;
+            border-radius: 8px;
+            background: #111827;
+            color: var(--text);
+            font-size: 24px;
+            font-weight: bold;
+            text-align: center;
+        }
+
+        .recording-indicator {
+            color: var(--green);
+            font-weight: bold;
+        }
+
         #log {
             background: #030712;
             border-radius: 10px;
@@ -161,9 +179,19 @@
         </div>
 
         <div class="card">
-            <div class="card-title">Terrain</div>
-            <div id="terrain" class="value">--</div>
-            <div class="unit">Classification</div>
+            <div class="card-title">Distance Traveled</div>
+            <div id="distance" class="value">0.000</div>
+            <div class="unit">miles this connection</div>
+        </div>
+
+        <div class="card">
+            <div class="card-title">Training Label</div>
+            <select id="trainingLabel" class="training-select" aria-label="Training terrain label">
+                <option value="Road">Road</option>
+                <option value="Sidewalk">Sidewalk</option>
+                <option value="Grass">Grass</option>
+            </select>
+            <div class="unit">Label applied to recorded samples</div>
         </div>
 
         <div class="card">
@@ -225,22 +253,19 @@ const BIKE_SERVICE_UUID =
 const BIKE_TELEMETRY_UUID =
     "0729d18b-fa96-4e02-a823-ed894186c380";
 
-// Firmware packet format (12 bytes, little-endian):
+// Firmware burst packet format (little-endian):
 // 0..1  sequence number: uint16
-// 2..3  acceleration X: int16, assumed milli-g
-// 4..5  acceleration Y: int16, assumed milli-g
-// 6..7  acceleration Z: int16, assumed milli-g
-// 8..9  speed: uint16, assumed hundredths of km/h
-// 10    battery percentage: uint8
-// 11    terrain enum: uint8
+// 2     sample count: uint8
+// 3..   N accelerometer samples, each X/Y/Z int16 milli-g (6 bytes each)
+// next 2 bytes: speed uint16, hundredths of km/h
+// next 1 byte: battery percentage
+// next 1 byte: terrain enum
+// Total length = 3 + (sample count * 6) + 4 bytes.
+const MAX_BURST_SAMPLES = 25;
 
-const TERRAIN_NAMES = {
-    0: "Unknown",
-    1: "Road",
-    2: "Gravel",
-    3: "Trail",
-    4: "Off-road"
-};
+// Training labels are selected manually in the dashboard. The firmware terrain
+// byte is still parsed to preserve the burst packet layout, but is not used as
+// the training label.
 
 let device = null;
 let server = null;
@@ -251,7 +276,8 @@ const statusElement = document.getElementById("status");
 const connectButton = document.getElementById("connectButton");
 const disconnectButton = document.getElementById("disconnectButton");
 const speedElement = document.getElementById("speed");
-const terrainElement = document.getElementById("terrain");
+const distanceElement = document.getElementById("distance");
+const trainingLabelElement = document.getElementById("trainingLabel");
 const accelXElement = document.getElementById("accelX");
 const accelYElement = document.getElementById("accelY");
 const accelZElement = document.getElementById("accelZ");
@@ -266,6 +292,70 @@ let referencePitchDeg = null;
 const sequenceElement = document.getElementById("sequence");
 const connectionElement = document.getElementById("connection");
 const logElement = document.getElementById("log");
+
+// Distance is integrated between received telemetry packets. The average of
+// the previous and current speeds is used for a simple trapezoidal estimate.
+let distanceMiles = 0;
+let lastDistanceTimestampMs = null;
+let lastSpeedMph = null;
+
+// One CSV row is stored for every accelerometer sample in every received burst.
+// The BMI323 is configured for 50 Hz, so sample timestamps are estimated at 20 ms
+// intervals relative to the notification reception time.
+const ACCEL_SAMPLE_PERIOD_MS = 20;
+let isRecording = false;
+let trainingRows = [];
+let recordingStartedAtMs = null;
+let recordingStartedAtIso = null;
+let recordingTrainingLabel = "Road";
+
+function startTrainingRecording() {
+    trainingRows = [];
+    recordingStartedAtMs = performance.now();
+    recordingStartedAtIso = new Date().toISOString();
+    recordingTrainingLabel = trainingLabelElement.value;
+    trainingLabelElement.disabled = true;
+    isRecording = true;
+    log(`TRAINING RECORDING STARTED — label: ${recordingTrainingLabel}.`);
+}
+
+function csvEscape(value) {
+    const text = String(value ?? "");
+    return /[",\\n\\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function downloadTrainingCsv() {
+    if (!isRecording) return;
+
+    isRecording = false;
+    trainingLabelElement.disabled = false;
+    const header = ["x", "y", "z", "timestamp"];
+    const lines = [header.join(",")];
+
+    for (const row of trainingRows) {
+        lines.push(row.map(csvEscape).join(","));
+    }
+
+    const csv = lines.join("\r\n") + "\r\n";
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${recordingTrainingLabel}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    log(`TRAINING CSV DOWNLOADED: ${recordingTrainingLabel}.csv (${trainingRows.length} samples; columns: X, Y, Z, timestamp).`);
+}
+
+function resetDistance() {
+    distanceMiles = 0;
+    lastDistanceTimestampMs = null;
+    lastSpeedMph = null;
+    distanceElement.textContent = "0.000";
+}
 
 function log(message) {
     const time = new Date().toLocaleTimeString();
@@ -282,6 +372,9 @@ function setStatus(message, type = "") {
 
 connectButton.addEventListener("click", connectToBike);
 disconnectButton.addEventListener("click", disconnectBike);
+trainingLabelElement.addEventListener("change", () => {
+    log(`Next recording will use training label "${trainingLabelElement.value}".`);
+});
 
 async function connectToBike() {
     if (!navigator.bluetooth) {
@@ -311,6 +404,8 @@ async function connectToBike() {
 
         server = await device.gatt.connect();
         log("GATT connection successful.");
+        resetDistance();
+        log("Distance counter reset for this connection.");
 
         setStatus("Discovering BikeSense service...");
         bikeService = await server.getPrimaryService(BIKE_SERVICE_UUID);
@@ -330,6 +425,7 @@ async function connectToBike() {
         await telemetryCharacteristic.startNotifications();
         log("Notifications enabled; subscribed to BikeTelemetry.");
 
+        startTrainingRecording();
         setStatus(`🟢 Connected to ${device.name || "BikeSense"}`, "connected");
         connectionElement.textContent = "ON";
         connectButton.style.display = "none";
@@ -354,18 +450,72 @@ async function connectToBike() {
 function handleTelemetry(event) {
     const data = event.target.value;
 
-    if (data.byteLength !== 12) {
-        log(`Unexpected telemetry length: ${data.byteLength} bytes (expected 12).`);
+    // Minimum packet: 3-byte header + 4-byte telemetry trailer.
+    if (data.byteLength < 7) {
+        log(`Invalid burst: ${data.byteLength} bytes (minimum is 7).`);
         return;
     }
 
     const sequence = data.getUint16(0, true);
-    const accelX = data.getInt16(2, true);
-    const accelY = data.getInt16(4, true);
-    const accelZ = data.getInt16(6, true);
-    const speedRaw = data.getUint16(8, true);
-    const battery = data.getUint8(10);
-    const terrainCode = data.getUint8(11);
+    const sampleCount = data.getUint8(2);
+
+    if (sampleCount < 1 || sampleCount > MAX_BURST_SAMPLES) {
+        log(`Invalid sample count ${sampleCount}; expected 1-${MAX_BURST_SAMPLES}.`);
+        return;
+    }
+
+    const expectedLength = 3 + (sampleCount * 6) + 4;
+    if (data.byteLength !== expectedLength) {
+        log(`Invalid burst length: ${data.byteLength} bytes; expected ${expectedLength} for ${sampleCount} samples.`);
+        return;
+    }
+
+    // Parse all samples. The dashboard displays only the first sample.
+    const samples = [];
+    let offset = 3;
+
+    for (let i = 0; i < sampleCount; i++) {
+        samples.push({
+            x: data.getInt16(offset, true),
+            y: data.getInt16(offset + 2, true),
+            z: data.getInt16(offset + 4, true)
+        });
+        offset += 6;
+    }
+
+    const firstSample = samples[0];
+    const accelX = firstSample.x;
+    const accelY = firstSample.y;
+    const accelZ = firstSample.z;
+
+    const speedRaw = data.getUint16(offset, true);
+    const battery = data.getUint8(offset + 2);
+    const firmwareTerrainCode = data.getUint8(offset + 3);
+
+    // Record every sample, not just the first sample shown on the dashboard.
+    if (isRecording && recordingStartedAtMs !== null) {
+        const receivedAtMs = performance.now();
+        const receivedAtDateMs = Date.now();
+        for (let i = 0; i < samples.length; i++) {
+            const sampleTimeMs =
+                receivedAtMs - ((samples.length - 1 - i) * ACCEL_SAMPLE_PERIOD_MS);
+            const elapsedMs = Math.max(0, sampleTimeMs - recordingStartedAtMs);
+            const timestampIso = new Date(
+                receivedAtDateMs - ((samples.length - 1 - i) * ACCEL_SAMPLE_PERIOD_MS)
+            ).toISOString();
+
+            trainingRows.push([
+                samples[i].x,
+                samples[i].y,
+                samples[i].z,
+                timestampIso
+            ]);
+        }
+    }
+
+    // Keep packet acknowledgement as text in the log; no separate acknowledgement tile.
+    log(`ACK: Received and parsed ${sampleCount} accelerometer samples in burst #${sequence}. ` +
+        `Recorded ${isRecording ? sampleCount : 0} samples with label "${trainingLabelElement.value}".`);
 
     // Estimate pitch from gravity measured by the accelerometer.
     const pitchDeg = Math.atan2(
@@ -394,6 +544,18 @@ function handleTelemetry(event) {
     const speedKmh = speedRaw / 100;
     const speedMph = speedKmh * 0.621371;
 
+    // Integrate distance using elapsed wall-clock time between BLE updates.
+    // mph * hours = miles. The first packet establishes the time/speed baseline.
+    const nowMs = performance.now();
+    if (lastDistanceTimestampMs !== null && lastSpeedMph !== null) {
+        const elapsedHours = (nowMs - lastDistanceTimestampMs) / 3600000;
+        const averageSpeedMph = (lastSpeedMph + speedMph) / 2;
+        distanceMiles += averageSpeedMph * elapsedHours;
+    }
+    lastDistanceTimestampMs = nowMs;
+    lastSpeedMph = speedMph;
+    distanceElement.textContent = distanceMiles.toFixed(3);
+
     sequenceElement.textContent = sequence;
     accelXElement.textContent = accelX;
     accelYElement.textContent = accelY;
@@ -403,14 +565,15 @@ function handleTelemetry(event) {
         `${pitchChangeDeg >= 0 ? "+" : ""}${pitchChangeDeg.toFixed(1)}° from reference`;
     speedElement.textContent = speedMph.toFixed(1);
     batteryElement.textContent = `${battery}%`;
-    terrainElement.textContent = TERRAIN_NAMES[terrainCode] ?? `Code ${terrainCode}`;
 
     log(
-        `Telemetry #${sequence}: ` +
+        `Burst #${sequence} (${sampleCount} samples; displaying sample 1): ` +
         `X=${accelX} mg, Y=${accelY} mg, Z=${accelZ} mg, ` +
         `Orientation=${orientation} (${pitchChangeDeg.toFixed(1)}° from reference), ` +
         `Speed=${speedKmh.toFixed(2)} km/h (${speedMph.toFixed(1)} mph), ` +
-        `Battery=${battery}%, Terrain=${TERRAIN_NAMES[terrainCode] ?? terrainCode}`
+        `Distance=${distanceMiles.toFixed(3)} mi, ` +
+        `Battery=${battery}%, FirmwareTerrainCode=${firmwareTerrainCode}, ` +
+        `TrainingLabel=${trainingLabelElement.value}`
     );
 }
 
@@ -419,12 +582,14 @@ function disconnectBike() {
         log("Disconnecting...");
         device.gatt.disconnect();
     } else {
+        downloadTrainingCsv();
         resetUI();
     }
 }
 
 function handleDisconnect() {
     log("BLE device disconnected.");
+    downloadTrainingCsv();
     resetUI();
 }
 
@@ -433,7 +598,7 @@ function resetUI() {
     connectionElement.textContent = "OFF";
 
     speedElement.textContent = "--";
-    terrainElement.textContent = "--";
+    resetDistance();
     accelXElement.textContent = "--";
     accelYElement.textContent = "--";
     accelZElement.textContent = "--";
@@ -462,7 +627,7 @@ function resetUI() {
 if (!navigator.bluetooth) {
     log("Web Bluetooth is unavailable in this browser or context.");
 } else {
-    log("Web Bluetooth is available. Connect to your BikeSense device.");
+    log("Web Bluetooth is available. Choose a training label, connect, and collect accelerometer samples.");
 }
 </script>
 </body>
